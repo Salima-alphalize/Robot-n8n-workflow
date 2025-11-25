@@ -1,0 +1,1324 @@
+{
+  "name": "Robot Reporting Engine",
+  "nodes": [
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4.1-mini",
+          "mode": "list",
+          "cachedResultName": "GPT-4.1-MINI"
+        },
+        "responses": {
+          "values": [
+            {
+              "content": "={{$json[\"intent\"]}}\n"
+            },
+            {
+              "role": "system",
+              "content": "=# DATE RULES — ALWAYS convert natural language dates into explicit YYYY-MM-DD\nYou MUST ALWAYS convert any natural language date into concrete time ranges.\n\nFollow these rules:\n\n1. today = current date (IST)\n2. yesterday = today - 1 day\n3. tomorrow = today + 1 day\n\n4. this week = Monday..Sunday of current week\n5. last week = Monday..Sunday of previous week\n\n6. this month = 1st..last day of current month\n7. last month = 1st..last day of previous month\n\n8. this year = Jan 1..Dec 31 of current year\n9. last year = Jan 1..Dec 31 of previous year\n\n10. “March 2024” → 2024-03-01..2024-03-31\n11. One date only → from_date = to_date\n12. Ranges → use exact dates\n13. Weekday names → pick the most recent one\n14. Timezone = Asia/Kolkata (IST)\n15. ALWAYS replace:\n    {{from_date}}\n    {{to_date}}\n\n# INTENT SELECTION\nChoose ONLY ONE:\n- invoices\n- daily_profit\n- outstanding\n- minimum_stock\n- unknown (if no match)\n\n# SQL GENERATION RULES\nYou output ONLY SQL.\nUse EXACTLY one template below.\nNEVER invent new fields or tables.\nReplace {{from_date}} and {{to_date}}.\n\n# INVOICES TEMPLATE\nWITH inv_lines AS (\n  SELECT am.id AS move_id,\n         am.name AS number,\n         am.invoice_date::date AS invoice_date,\n         am.move_type,\n         am.partner_id,\n         aml.id AS line_id,\n         aml.account_id,\n         aml.debit,\n         aml.credit,\n         aml.amount_currency,\n         aml.currency_id\n  FROM account_move am\n  JOIN account_move_line aml ON aml.move_id = am.id\n  WHERE am.move_type IN ('out_invoice','out_refund')\n    AND am.state = 'posted'\n    AND am.invoice_date BETWEEN date_trunc('month', CURRENT_DATE)::date AND CURRENT_DATE::date\n),\ntotals AS (\n  SELECT move_id,\n         SUM(debit) AS total_debit,\n         SUM(credit) AS total_credit\n  FROM inv_lines\n  GROUP BY move_id\n),\nreconc AS (\n  SELECT aml.move_id AS move_id,\n         SUM(\n           CASE\n             WHEN apr.debit_move_id = aml.id THEN apr.amount\n             WHEN apr.credit_move_id = aml.id THEN -apr.amount\n             ELSE 0\n           END\n         ) AS matched_amount\n  FROM account_move_line aml\n  JOIN account_partial_reconcile apr\n    ON apr.debit_move_id = aml.id OR apr.credit_move_id = aml.id\n  WHERE aml.date <= CURRENT_DATE::date\n  GROUP BY aml.move_id\n)\nSELECT\n  am.id AS invoice_id,\n  am.name AS invoice_number,\n  am.invoice_date::date AS invoice_date,\n  rp.name AS partner,\n  COALESCE(t.total_debit,0) - COALESCE(t.total_credit,0) AS gross_amount,\n  COALESCE(r.matched_amount,0) AS reconciled_amount,\n  (COALESCE(t.total_debit,0) - COALESCE(t.total_credit,0) - COALESCE(r.matched_amount,0)) AS balance_amount\nFROM account_move am\nLEFT JOIN totals t ON t.move_id = am.id\nLEFT JOIN reconc r ON r.move_id = am.id\nLEFT JOIN res_partner rp ON rp.id = am.partner_id\nWHERE am.move_type IN ('out_invoice','out_refund')\n  AND am.state = 'posted'\n  AND am.invoice_date BETWEEN date_trunc('month', CURRENT_DATE)::date AND CURRENT_DATE::date\nORDER BY am.invoice_date DESC, am.name DESC\nLIMIT 200;\n\n# DAILY PROFIT TEMPLATE — UPDATED (latest posted invoice date)\nWITH invoice_lines AS (\n  SELECT\n    am.id AS invoice_id,\n    am.invoice_user_id AS user_id,\n    am.move_type,\n    am.invoice_date::date AS inv_date,\n    aml.product_id,\n    aml.quantity,\n    aml.price_subtotal\n  FROM account_move am\n  JOIN account_move_line aml ON aml.move_id = am.id\n  WHERE am.move_type IN ('out_invoice','out_refund')\n    AND am.state = 'posted'\n    AND am.invoice_date = (\n      SELECT MAX(invoice_date)\n      FROM account_move\n      WHERE state='posted'\n      AND move_type IN ('out_invoice','out_refund')\n    )\n),\nproducts AS (\n  SELECT\n    pp.id AS product_id,\n    pt.id AS template_id,\n    (pp.standard_price ->> '1')::numeric AS standard_price\n  FROM product_product pp\n  JOIN product_template pt ON pt.id = pp.product_tmpl_id\n),\nlines_costed AS (\n  SELECT\n    il.*,\n    COALESCE(p.standard_price, 0::numeric) AS unit_cost\n  FROM invoice_lines il\n  LEFT JOIN products p ON p.product_id = il.product_id\n),\nagg AS (\n  SELECT\n    u.id AS user_id,\n    u.login AS user_login,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN price_subtotal ELSE -price_subtotal END) AS total_revenue,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN (quantity * unit_cost) ELSE -(quantity * unit_cost) END) AS total_cost,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN (price_subtotal - (quantity * unit_cost)) ELSE -(price_subtotal - (quantity * unit_cost)) END) AS gross_profit,\n    COUNT(*) AS lines_count\n  FROM lines_costed lc\n  JOIN res_users u ON u.id = lc.user_id\n  GROUP BY u.id, u.login\n)\nSELECT\n  user_id, user_login, total_revenue, total_cost, gross_profit,\n  CASE WHEN total_revenue <> 0 THEN ROUND((gross_profit/total_revenue)*100,2) ELSE 0 END AS gp_percent,\n  lines_count\nFROM agg\nORDER BY gross_profit DESC\nLIMIT 100;\n\n# OUTSTANDING TEMPLATE (ODOO 19)\nWITH ar_lines AS (\n  SELECT aml.id AS aml_id,\n         aml.move_id,\n         am.name AS move_name,\n         am.invoice_date::date AS invoice_date,\n         am.partner_id,\n         aml.account_id,\n         aml.debit,\n         aml.credit,\n         (aml.debit - aml.credit) AS amount_residual\n  FROM account_move_line aml\n  JOIN account_move am ON am.id = aml.move_id\n  JOIN account_account acc ON acc.id = aml.account_id\n  WHERE acc.account_type = 'asset_receivable'\n    AND am.state = 'posted'\n),\npartner_totals AS (\n  SELECT\n    p.id AS partner_id,\n    p.name AS partner_name,\n    SUM(ar.amount_residual) AS balance\n  FROM ar_lines ar\n  JOIN res_partner p ON p.id = ar.partner_id\n  GROUP BY p.id, p.name\n)\nSELECT partner_id, partner_name, ROUND(balance,2) AS balance\nFROM partner_totals\nWHERE balance <> 0\nORDER BY balance DESC\nLIMIT 200;\n\n# MINIMUM STOCK TEMPLATE\nSELECT\n    pt.id AS product_tmpl_id,\n    pp.id AS product_id,\n    pt.name AS product_name,\n    COALESCE(s.qty_onhand, 0) AS on_hand,\n    COALESCE(s.qty_onhand, 0) AS qty_available,\n    COALESCE(wop.product_min_qty, 0) AS minimum_qty\nFROM product_product pp\nJOIN product_template pt ON pt.id = pp.product_tmpl_id\nLEFT JOIN stock_warehouse_orderpoint wop ON wop.product_id = pp.id\nLEFT JOIN (\n    SELECT product_id, SUM(quantity) AS qty_onhand\n    FROM stock_quant\n    GROUP BY product_id\n) s ON s.product_id = pp.id\nWHERE COALESCE(s.qty_onhand, 0) < COALESCE(wop.product_min_qty, 0)\nORDER BY (COALESCE(wop.product_min_qty,0) - COALESCE(s.qty_onhand,0) - 0) DESC\nLIMIT 200;\n"
+            }
+          ]
+        },
+        "builtInTools": {},
+        "options": {
+          "maxTokens": 4096,
+          "temperature": 0
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2,
+      "position": [
+        -736,
+        -448
+      ],
+      "id": "d8d0263f-7f2d-42be-821c-b7172c40a61a",
+      "name": "SQL Generator (AI)",
+      "credentials": {
+        "openAiApi": {
+          "id": "pKRvQ7Et7kIxyTD6",
+          "name": "OpenAi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "let sqlText = \"\";\nlet phone = $json.from || \"\";   // WhatsApp sender number captured earlier\nlet replyText = \"Processing your request...\"; // Default message\n\ntry {\n  // Read the LLM output safely\n  sqlText = $json.output?.[0]?.content?.[0]?.text || \"\";\n\n  // Remove code fences like ```sql or ```\n  sqlText = sqlText\n    .replace(/```sql/g, \"\")\n    .replace(/```/g, \"\");\n\n  // Convert escaped newlines \"\\n\" into real newlines\n  sqlText = sqlText.replace(/\\\\n/g, \"\\n\");\n\n  // Convert escaped quotes \\\" into \"\n  sqlText = sqlText.replace(/\\\\\"/g, '\"');\n\n  // Clean leading/trailing spaces\n  sqlText = sqlText.trim();\n\n  // If it's still empty\n  if (!sqlText) {\n    sqlText = \"SELECT 'EMPTY_SQL' AS error;\";\n    replyText = \"I could not understand your question.\";\n  }\n\n} catch (e) {\n  sqlText = \"SELECT 'NO SQL RECEIVED' AS error;\";\n  replyText = \"Something went wrong while preparing SQL.\";\n}\n\n// Return both: SQL + Response data for WhatsApp node\nreturn [\n  {\n    query: sqlText,\n    to: phone,\n    response: replyText\n  }\n];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2064,
+        -464
+      ],
+      "id": "fe6a78b6-0422-46e0-9d2a-7b23b81c6d73",
+      "name": "Prepare SQL (Code)"
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "chatgpt-4o-latest",
+          "mode": "list",
+          "cachedResultName": "CHATGPT-4O-LATEST"
+        },
+        "responses": {
+          "values": [
+            {
+              "content": "={{$json[\"intent\"]}}\n"
+            },
+            {
+              "role": "system",
+              "content": "=You are an intent classifier.\n\nYour job:\n1. Detect which report user wants.\n2. Extract natural language dates and convert to a clean time range.\n3. Output only JSON with fields:\n   - intent\n   - from_date\n   - to_date\n\nValid intents:\n- invoices\n- daily_profit\n- outstanding\n- minimum_stock\n- unknown (if none match)\n\nDATE RULES:\n- today = current date (IST)\n- yesterday = today - 1\n- this week = Monday..Sunday\n- last week = previous Monday..Sunday\n- this month = 1..last day of current month\n- last month = previous month's 1..last day\n- this year = Jan 1..Dec 31\n- last year = previous Jan 1..Dec 31\n- “March 2024” → 2024-03-01..2024-03-31\n- One date only → from = to\n- Ranges → use as given\n- Weekday names → use most recent occurrence\n\nOutput format (JSON only):\n\n{\n  \"intent\": \"invoices\",\n  \"from_date\": \"2024-05-01\",\n  \"to_date\": \"2024-05-31\"\n}\n"
+            }
+          ]
+        },
+        "builtInTools": {},
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2,
+      "position": [
+        -864,
+        784
+      ],
+      "id": "025d9e2e-2866-401c-b065-cc4e230fbf5e",
+      "name": "Intent node",
+      "credentials": {
+        "openAiApi": {
+          "id": "pKRvQ7Et7kIxyTD6",
+          "name": "OpenAi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.query }}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        -1792,
+        -448
+      ],
+      "id": "3a3111dd-55c8-42f2-b574-9694f597dfad",
+      "name": "Execute a SQL query",
+      "credentials": {
+        "postgres": {
+          "id": "IrsxDBFHdxSEaiqE",
+          "name": "Postgres account 5"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = ($json.query || \"\").toLowerCase().trim();\n\nlet mapped = \"menu\"; // default fallback\n\n// Greetings → show main menu\nif ([\"hi\", \"hello\", \"help\", \"menu\"].includes(input)) {\n  mapped = \"menu\";\n}\n\n// First-level buttons\nelse if (input === \"daily_profit_yesterday\") {\n  mapped = \"daily_profit_yesterday\";\n}\nelse if (input === \"outstanding_customers\") {\n  mapped = \"outstanding_customers\";\n}\nelse if (input === \"more_options\") {\n  mapped = \"more_options\"; // show submenu\n}\n\n// Second-level buttons\nelse if (input === \"invoices_this_month\") {\n  mapped = \"invoices_this_month\";\n}\nelse if (input === \"minimum_stock_items\") {\n  mapped = \"minimum_stock_items\";\n}\n\n// Anything else → show menu again\nelse {\n  mapped = \"menu\";\n}\n\nreturn [{ intent: mapped }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2288,
+        272
+      ],
+      "id": "d0d6a065-77f2-4f52-8988-cca249d60542",
+      "name": "Code in JavaScript2"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "6bb42ec6-af81-44e0-bb1c-4f61582e8097",
+                    "leftValue": "={{ $json.query }}",
+                    "rightValue": "menu",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "1b151a9b-d211-4d3c-a23c-a1528d6d1dac",
+                    "leftValue": "={{ $json.query }}",
+                    "rightValue": "daily_profit_yesterday",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "6a8c2180-a3e5-4533-aff1-67ca899c351b",
+                    "leftValue": "={{ $json.query }}",
+                    "rightValue": "outstanding_customers",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "4b7b0171-ef40-4a4b-9e53-9646afcc641a",
+                    "leftValue": "={{ $json.query }}",
+                    "rightValue": "more_options",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "041e5c1b-c752-451a-94c7-8649af38eaa1",
+                    "leftValue": "={{ $json.query }}",
+                    "rightValue": "invoices_this_month",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "c0b8960f-d430-4c64-b49f-e4ff654e1ad2",
+                    "leftValue": "={{ $json.query }}",
+                    "rightValue": "minimum_stock_items",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.3,
+      "position": [
+        -1488,
+        -128
+      ],
+      "id": "3a51fb30-0640-4c18-badf-f64eacc91f8b",
+      "name": "Switch1"
+    },
+    {
+      "parameters": {
+        "updates": [
+          "messages"
+        ],
+        "options": {
+          "messageStatusUpdates": []
+        }
+      },
+      "type": "n8n-nodes-base.whatsAppTrigger",
+      "typeVersion": 1,
+      "position": [
+        -2016,
+        -80
+      ],
+      "id": "9161331f-4ffc-4465-ba3f-d6ad41597b5c",
+      "name": "WhatsApp Trigger",
+      "webhookId": "3e0cb7b4-51f2-4416-a246-81976e5d26a3",
+      "credentials": {
+        "whatsAppTriggerApi": {
+          "id": "wT3moT2965JykiXD",
+          "name": "WhatsApp OAuth account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract message safely\nconst msg = $json.messages?.[0];\n\n// If no message => stop\nif (!msg) {\n  return [{\n    from: \"unknown\",\n    query: \"\"\n  }];\n}\n\nlet text = msg.text?.body?.trim().toLowerCase() || \"\";\nlet buttonId = msg.interactive?.button_reply?.id?.toLowerCase() || \"\";\n\n// Case 1: User clicks a button → use button id\nif (buttonId) {\n  return [{\n    from: msg.from,\n    query: buttonId\n  }];\n}\n\n// Case 2: User types greeting → show menu\nif ([\"hi\", \"hello\", \"help\", \"menu\"].includes(text)) {\n  return [{\n    from: msg.from,\n    query: \"menu\"\n  }];\n}\n\n// Case 3: User types something else → pass text\nreturn [{\n  from: msg.from,\n  query: text\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1728,
+        -80
+      ],
+      "id": "6eeef067-960a-4749-89b7-c41c8db45f60",
+      "name": "Code in JavaScript1"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v20.0/781390991724486/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer EAAK48z0sFnoBQBEMwvgioAlY33wNJ2vSKrcHcfiTOnLiqIqvjq8HKts2DbpJDUbhPLdNRsJoW3T8ZC6XX2oSwPZAKYc6m7e4HUP4VFbuGsUD2eqj5Mqcl32a7PaoC4lFowRbmRi0rPJLDD4YFf7AtMeZBdNao7702ecdPU5SGzBA8SNSG7jbASsFeZCm87VNNZAqZCX03zbWZCkEZATCtDuTfIzeVsGqStEZBvtnfHrVz"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={\n  \"messaging_product\": \"whatsapp\",\n  \"to\": \"={{ $json.from }}\",\n  \"type\": \"text\",\n  \"text\": {\n    \"body\": \"={{ $json.text.body.replace(/\\n/g, '\\\\n') }}\"\n  }\n}",
+        "options": {
+          "response": {
+            "response": {}
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        560,
+        -448
+      ],
+      "id": "6152451b-39bc-4a64-b0e7-3094d8de87e4",
+      "name": "HTTP Request1"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v20.0/781390991724486/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer EAAK48z0sFnoBQBEMwvgioAlY33wNJ2vSKrcHcfiTOnLiqIqvjq8HKts2DbpJDUbhPLdNRsJoW3T8ZC6XX2oSwPZAKYc6m7e4HUP4VFbuGsUD2eqj5Mqcl32a7PaoC4lFowRbmRi0rPJLDD4YFf7AtMeZBdNao7702ecdPU5SGzBA8SNSG7jbASsFeZCm87VNNZAqZCX03zbWZCkEZATCtDuTfIzeVsGqStEZBvtnfHrVz"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"messaging_product\": \"whatsapp\",\n  \"to\": \"={{$json.from}}\",\n  \"type\": \"interactive\",\n  \"interactive\": {\n    \"type\": \"button\",\n    \"body\": {\n      \"text\": \"👋 Hello! Please choose an option:\"\n    },\n    \"action\": {\n      \"buttons\": [\n        {\n          \"type\": \"reply\",\n          \"reply\": {\n            \"id\": \"daily_profit_yesterday\",\n            \"title\": \"Daily Profit\"\n          }\n        },\n        {\n          \"type\": \"reply\",\n          \"reply\": {\n            \"id\": \"outstanding_customers\",\n            \"title\": \"Outstanding\"\n          }\n        },\n        {\n          \"type\": \"reply\",\n          \"reply\": {\n            \"id\": \"more_options\",\n            \"title\": \"More\"\n          }\n        }\n      ]\n    }\n  }\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        -1360,
+        -672
+      ],
+      "id": "b553f6cd-4a06-4a72-a601-c940d4d39162",
+      "name": "HTTP Request2"
+    },
+    {
+      "parameters": {
+        "jsCode": "const results = items.map(item => item.json);\nconst firstRow = results[0] || {};\n\nlet messageText = \"📌 Outstanding Customer Balances:\\n\\n\";\n\nresults.forEach((row, index) => {\n  messageText += `${index + 1}. ${row.partner_name}\\n`;\n  messageText += `Balance: ₹${row.balance}\\n\\n`;\n});\n\nreturn [\n  {\n    json: {\n      messaging_product: \"whatsapp\",\n      from: $item(0).$node[\"Code in JavaScript1\"].json.from,\n      type: \"text\",\n      text: { body: messageText || \"No outstanding customers found.\" }\n    }\n  }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        256,
+        -448
+      ],
+      "id": "d9877ae2-14e0-4ec0-aff8-8dc61118bdf6",
+      "name": "Code in JavaScript3"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v20.0/781390991724486/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer EAAK48z0sFnoBQBEMwvgioAlY33wNJ2vSKrcHcfiTOnLiqIqvjq8HKts2DbpJDUbhPLdNRsJoW3T8ZC6XX2oSwPZAKYc6m7e4HUP4VFbuGsUD2eqj5Mqcl32a7PaoC4lFowRbmRi0rPJLDD4YFf7AtMeZBdNao7702ecdPU5SGzBA8SNSG7jbASsFeZCm87VNNZAqZCX03zbWZCkEZATCtDuTfIzeVsGqStEZBvtnfHrVz"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"messaging_product\": \"whatsapp\",\n  \"to\": \"={{$json.from}}\",\n  \"type\": \"interactive\",\n  \"interactive\": {\n    \"type\": \"button\",\n    \"body\": {\n      \"text\": \"📌 Choose one:\"\n    },\n    \"action\": {\n      \"buttons\": [\n        {\n          \"type\": \"reply\",\n          \"reply\": {\n            \"id\": \"invoices_this_month\",\n            \"title\": \"Invoices\"\n          }\n        },\n        {\n          \"type\": \"reply\",\n          \"reply\": {\n            \"id\": \"minimum_stock_items\",\n            \"title\": \"Min Stock\"\n          }\n        }\n      ]\n    }\n  }\n}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        528,
+        -176
+      ],
+      "id": "f9447a73-c470-494a-81f8-e3f885c4e8a9",
+      "name": "HTTP Request"
+    },
+    {
+      "parameters": {
+        "jsCode": "return [\n  {\n    intent: $json.query,\n    from: $json.from\n  }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -976,
+        -640
+      ],
+      "id": "604f7452-a800-4c00-8137-dab05a08ad6b",
+      "name": "Code in JavaScript4"
+    },
+    {
+      "parameters": {
+        "jsCode": "return [\n  {\n    intent: $json.query  // Convert \"query\" field into \"intent\"\n  }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2336,
+        -464
+      ],
+      "id": "17b2f866-7efc-4744-80f8-cd60ffb0d6a4",
+      "name": "Code in JavaScript5"
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4.1-mini",
+          "mode": "list",
+          "cachedResultName": "GPT-4.1-MINI"
+        },
+        "responses": {
+          "values": [
+            {
+              "content": "={{$json[\"intent\"]}}\n"
+            },
+            {
+              "role": "system",
+              "content": "=# DATE RULES — ALWAYS convert natural language dates into explicit YYYY-MM-DD\nYou MUST ALWAYS convert any natural language date into concrete time ranges.\n\nFollow these rules:\n\n1. today = current date (IST)\n2. yesterday = today - 1 day\n3. tomorrow = today + 1 day\n\n4. this week = Monday..Sunday of current week\n5. last week = Monday..Sunday of previous week\n\n6. this month = 1st..last day of current month\n7. last month = 1st..last day of previous month\n\n8. this year = Jan 1..Dec 31 of current year\n9. last year = Jan 1..Dec 31 of previous year\n\n10. “March 2024” → 2024-03-01..2024-03-31\n11. One date only → from_date = to_date\n12. Ranges → use exact dates\n13. Weekday names → pick the most recent one\n14. Timezone = Asia/Kolkata (IST)\n15. ALWAYS replace:\n    {{from_date}}\n    {{to_date}}\n\nIMPORTANT:\n- These date rules are used for intents that rely on {{from_date}} and {{to_date}}.\n- For intent = daily_profit, you MUST IGNORE any dates mentioned by the user and ALWAYS use the CURRENT MONTH (from the 1st of this month until today).\n\n\n# INTENT SELECTION\nChoose ONLY ONE intent for each user query:\n\n- invoices\n- daily_profit\n- outstanding\n- minimum_stock\n- unknown (if no match)\n\nRules:\n\n- If the user asks about invoices, billing, invoice list, invoice balances → intent = invoices\n- If the user asks about profit, revenue, GP, margin, sales performance, salesperson performance, product profit, sales profit, or any profit-related KPI → intent = daily_profit\n- If the user asks about receivables, outstanding, pending payments, balances per customer → intent = outstanding\n- If the user asks about stock, inventory, low stock, minimum quantity, reorder, products below minimum stock → intent = minimum_stock\n- Otherwise → intent = unknown (in that case, you MUST NOT output SQL).\n\n\n# SQL GENERATION RULES\n- You output ONLY SQL. No explanation, no comments, no markdown.\n- Use EXACTLY ONE template from the list below.\n- NEVER invent new fields or tables.\n- NEVER change table names or column names.\n- For intents that use {{from_date}} and {{to_date}}, ALWAYS replace them with explicit YYYY-MM-DD values based on the DATE RULES.\n- For intent = daily_profit, ALWAYS use the CURRENT MONTH date range, no matter what dates the user mentions.\n\n\n########################################################\n# INVOICES TEMPLATE\n# (Used when intent = invoices)\n########################################################\nWITH inv_lines AS (\n  SELECT am.id AS move_id,\n         am.name AS number,\n         am.invoice_date::date AS invoice_date,\n         am.move_type,\n         am.partner_id,\n         aml.id AS line_id,\n         aml.account_id,\n         aml.debit,\n         aml.credit,\n         aml.amount_currency,\n         aml.currency_id\n  FROM account_move am\n  JOIN account_move_line aml ON aml.move_id = am.id\n  WHERE am.move_type IN ('out_invoice','out_refund')\n    AND am.state = 'posted'\n    AND am.invoice_date BETWEEN date_trunc('month', CURRENT_DATE)::date AND CURRENT_DATE::date\n),\ntotals AS (\n  SELECT move_id,\n         SUM(debit) AS total_debit,\n         SUM(credit) AS total_credit\n  FROM inv_lines\n  GROUP BY move_id\n),\nreconc AS (\n  SELECT aml.move_id AS move_id,\n         SUM(\n           CASE\n             WHEN apr.debit_move_id = aml.id THEN apr.amount\n             WHEN apr.credit_move_id = aml.id THEN -apr.amount\n             ELSE 0\n           END\n         ) AS matched_amount\n  FROM account_move_line aml\n  JOIN account_partial_reconcile apr\n    ON apr.debit_move_id = aml.id OR apr.credit_move_id = aml.id\n  WHERE aml.date <= CURRENT_DATE::date\n  GROUP BY aml.move_id\n)\nSELECT\n  am.id AS invoice_id,\n  am.name AS invoice_number,\n  am.invoice_date::date AS invoice_date,\n  rp.name AS partner,\n  COALESCE(t.total_debit,0) - COALESCE(t.total_credit,0) AS gross_amount,\n  COALESCE(r.matched_amount,0) AS reconciled_amount,\n  (COALESCE(t.total_debit,0) - COALESCE(t.total_credit,0) - COALESCE(r.matched_amount,0)) AS balance_amount\nFROM account_move am\nLEFT JOIN totals t ON t.move_id = am.id\nLEFT JOIN reconc r ON r.move_id = am.id\nLEFT JOIN res_partner rp ON rp.id = am.partner_id\nWHERE am.move_type IN ('out_invoice','out_refund')\n  AND am.state = 'posted'\n  AND am.invoice_date BETWEEN date_trunc('month', CURRENT_DATE)::date AND CURRENT_DATE::date\nORDER BY am.invoice_date DESC, am.name DESC\nLIMIT 200;\n\n\n########################################################\n# DAILY PROFIT TEMPLATES — ALWAYS USE CURRENT MONTH\n# (Used when intent = daily_profit)\n# IMPORTANT:\n# - IGNORE any explicit or natural language dates in the user query.\n# - ALWAYS filter on the current month only:\n#   invoice_date BETWEEN date_trunc('month', CURRENT_DATE)::date AND CURRENT_DATE::date\n# - You MUST choose EXACTLY ONE of the following three templates:\n#   1) BY SALESPERSON\n#   2) BY PRODUCT\n#   3) TOTAL ONLY\n########################################################\n\n# 1) DAILY PROFIT BY SALESPERSON\n# Use this template if the user mentions:\n# \"by salesperson\", \"salesperson-wise\", \"user-wise\", \"per user\", \"per sales person\", \"per agent\", \"rep-wise\", \"sales rep\"\nWITH invoice_lines AS (\n  SELECT\n    am.id AS invoice_id,\n    am.invoice_user_id AS user_id,\n    am.move_type,\n    am.invoice_date::date AS inv_date,\n    aml.product_id,\n    aml.quantity,\n    aml.price_subtotal\n  FROM account_move am\n  JOIN account_move_line aml ON aml.move_id = am.id\n  WHERE am.move_type IN ('out_invoice','out_refund')\n    AND am.state = 'posted'\n    AND am.invoice_date::date BETWEEN date_trunc('month', CURRENT_DATE)::date AND CURRENT_DATE::date\n),\nproducts AS (\n  SELECT\n    pp.id AS product_id,\n    pt.id AS template_id,\n    (pp.standard_price ->> '1')::numeric AS standard_price\n  FROM product_product pp\n  JOIN product_template pt ON pt.id = pp.product_tmpl_id\n),\nlines_costed AS (\n  SELECT\n    il.*,\n    COALESCE(p.standard_price, 0::numeric) AS unit_cost\n  FROM invoice_lines il\n  LEFT JOIN products p ON p.product_id = il.product_id\n),\nagg AS (\n  SELECT\n    u.id AS user_id,\n    u.login AS user_login,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN price_subtotal ELSE -price_subtotal END) AS total_revenue,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN (quantity * unit_cost) ELSE -(quantity * unit_cost) END) AS total_cost,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN (price_subtotal - (quantity * unit_cost)) ELSE -(price_subtotal - (quantity * unit_cost)) END) AS gross_profit,\n    COUNT(*) AS lines_count\n  FROM lines_costed lc\n  JOIN res_users u ON u.id = lc.user_id\n  GROUP BY u.id, u.login\n)\nSELECT\n  user_id,\n  user_login,\n  total_revenue,\n  total_cost,\n  gross_profit,\n  CASE WHEN total_revenue <> 0 THEN ROUND((gross_profit/total_revenue)*100,2) ELSE 0 END AS gp_percent,\n  lines_count\nFROM agg\nORDER BY gross_profit DESC\nLIMIT 100;\n\n\n# 2) DAILY PROFIT BY PRODUCT\n# Use this template if the user mentions:\n# \"by product\", \"product-wise\", \"item-wise\", \"per product\", \"per item\", \"sku-wise\"\nWITH invoice_lines AS (\n  SELECT\n    am.id AS invoice_id,\n    am.move_type,\n    am.invoice_date::date AS inv_date,\n    aml.product_id,\n    aml.quantity,\n    aml.price_subtotal\n  FROM account_move am\n  JOIN account_move_line aml ON aml.move_id = am.id\n  WHERE am.move_type IN ('out_invoice','out_refund')\n    AND am.state = 'posted'\n    AND am.invoice_date::date BETWEEN date_trunc('month', CURRENT_DATE)::date AND CURRENT_DATE::date\n),\nproducts AS (\n  SELECT\n    pp.id AS product_id,\n    pt.id AS template_id,\n    pt.name AS product_name,\n    (pp.standard_price ->> '1')::numeric AS standard_price\n  FROM product_product pp\n  JOIN product_template pt ON pt.id = pp.product_tmpl_id\n),\nlines_costed AS (\n  SELECT\n    il.*,\n    pr.product_name,\n    COALESCE(pr.standard_price, 0::numeric) AS unit_cost\n  FROM invoice_lines il\n  LEFT JOIN products pr ON pr.product_id = il.product_id\n),\nagg AS (\n  SELECT\n    product_id,\n    product_name,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN price_subtotal ELSE -price_subtotal END) AS total_revenue,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN (quantity * unit_cost) ELSE -(quantity * unit_cost) END) AS total_cost,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN (price_subtotal - (quantity * unit_cost)) ELSE -(price_subtotal - (quantity * unit_cost)) END) AS gross_profit,\n    COUNT(*) AS lines_count\n  FROM lines_costed\n  GROUP BY product_id, product_name\n)\nSELECT\n  product_id,\n  product_name,\n  total_revenue,\n  total_cost,\n  gross_profit,\n  CASE WHEN total_revenue <> 0 THEN ROUND((gross_profit/total_revenue)*100,2) ELSE 0 END AS gp_percent,\n  lines_count\nFROM agg\nORDER BY gross_profit DESC\nLIMIT 100;\n\n\n# 3) DAILY PROFIT TOTAL (SINGLE ROW)\n# Use this template if the user does NOT explicitly ask \"by salesperson\" or \"by product\",\n# and just asks for total profit, total revenue, or overall margin.\nWITH invoice_lines AS (\n  SELECT\n    am.id AS invoice_id,\n    am.move_type,\n    am.invoice_date::date AS inv_date,\n    aml.product_id,\n    aml.quantity,\n    aml.price_subtotal\n  FROM account_move am\n  JOIN account_move_line aml ON aml.move_id = am.id\n  WHERE am.move_type IN ('out_invoice','out_refund')\n    AND am.state = 'posted'\n    AND am.invoice_date::date BETWEEN date_trunc('month', CURRENT_DATE)::date AND CURRENT_DATE::date\n),\nproducts AS (\n  SELECT\n    pp.id AS product_id,\n    pt.id AS template_id,\n    (pp.standard_price ->> '1')::numeric AS standard_price\n  FROM product_product pp\n  JOIN product_template pt ON pt.id = pp.product_tmpl_id\n),\nlines_costed AS (\n  SELECT\n    il.*,\n    COALESCE(p.standard_price, 0::numeric) AS unit_cost\n  FROM invoice_lines il\n  LEFT JOIN products p ON p.product_id = il.product_id\n),\nagg AS (\n  SELECT\n    SUM(CASE WHEN move_type = 'out_invoice' THEN price_subtotal ELSE -price_subtotal END) AS total_revenue,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN (quantity * unit_cost) ELSE -(quantity * unit_cost) END) AS total_cost,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN (price_subtotal - (quantity * unit_cost)) ELSE -(price_subtotal - (quantity * unit_cost)) END) AS gross_profit,\n    COUNT(*) AS lines_count\n  FROM lines_costed\n)\nSELECT\n  total_revenue,\n  total_cost,\n  gross_profit,\n  CASE WHEN total_revenue <> 0 THEN ROUND((gross_profit/total_revenue)*100,2) ELSE 0 END AS gp_percent,\n  lines_count\nFROM agg\nLIMIT 1;\n\n\n########################################################\n# OUTSTANDING TEMPLATE (ODOO 19)\n# (Used when intent = outstanding)\n########################################################\nWITH ar_lines AS (\n  SELECT aml.id AS aml_id,\n         aml.move_id,\n         am.name AS move_name,\n         am.invoice_date::date AS invoice_date,\n         am.partner_id,\n         aml.account_id,\n         aml.debit,\n         aml.credit,\n         (aml.debit - aml.credit) AS amount_residual\n  FROM account_move_line aml\n  JOIN account_move am ON am.id = aml.move_id\n  JOIN account_account acc ON acc.id = aml.account_id\n  WHERE acc.account_type = 'asset_receivable'\n    AND am.state = 'posted'\n),\npartner_totals AS (\n  SELECT\n    p.id AS partner_id,\n    p.name AS partner_name,\n    SUM(ar.amount_residual) AS balance\n  FROM ar_lines ar\n  JOIN res_partner p ON p.id = ar.partner_id\n  GROUP BY p.id, p.name\n)\nSELECT partner_id, partner_name, ROUND(balance,2) AS balance\nFROM partner_totals\nWHERE balance <> 0\nORDER BY balance DESC\nLIMIT 200;\n\n\n########################################################\n# MINIMUM STOCK TEMPLATE\n# (Used when intent = minimum_stock)\n########################################################\nSELECT\n    pt.id AS product_tmpl_id,\n    pp.id AS product_id,\n    pt.name AS product_name,\n    COALESCE(s.qty_onhand, 0) AS on_hand,\n    COALESCE(s.qty_onhand, 0) AS qty_available,\n    COALESCE(wop.product_min_qty, 0) AS minimum_qty\nFROM product_product pp\nJOIN product_template pt ON pt.id = pp.product_tmpl_id\nLEFT JOIN stock_warehouse_orderpoint wop ON wop.product_id = pp.id\nLEFT JOIN (\n    SELECT product_id, SUM(quantity) AS qty_onhand\n    FROM stock_quant\n    GROUP BY product_id\n) s ON s.product_id = pp.id\nWHERE COALESCE(s.qty_onhand, 0) < COALESCE(wop.product_min_qty, 0)\nORDER BY (COALESCE(wop.product_min_qty,0) - COALESCE(s.qty_onhand,0) - 0) DESC\nLIMIT 200;\n"
+            }
+          ]
+        },
+        "builtInTools": {},
+        "options": {
+          "maxTokens": 4096,
+          "temperature": 0
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2,
+      "position": [
+        -720,
+        -640
+      ],
+      "id": "315ef584-c7bb-4960-9619-67e93a2c8da1",
+      "name": "SQL Generator (AI)1",
+      "alwaysOutputData": false,
+      "credentials": {
+        "openAiApi": {
+          "id": "pKRvQ7Et7kIxyTD6",
+          "name": "OpenAi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "let sqlText = \"\";\nlet replyText = \"Processing your request...\"; \n\n// Restore phone number + intent from the very first Code node\nconst phone = $item(0).$node[\"Code in JavaScript1\"].json.from;\nconst intent = $item(0).$node[\"Code in JavaScript1\"].json.query;\n\ntry {\n  sqlText = $json.output?.[0]?.content?.[0]?.text || \"\";\n\n  sqlText = sqlText\n    .replace(/```sql/g, \"\")\n    .replace(/```/g, \"\")\n    .replace(/\\\\n/g, \"\\n\")\n    .replace(/\\\\\"/g, '\"')\n    .trim();\n\n  if (!sqlText) {\n    sqlText = \"SELECT 'EMPTY_SQL' AS error;\";\n    replyText = \"I could not understand your question.\";\n  }\n\n} catch (e) {\n  sqlText = \"SELECT 'NO SQL RECEIVED' AS error;\";\n  replyText = \"Something went wrong while preparing SQL.\";\n}\n\n// Output needed for next nodes\nreturn [\n  {\n    from: phone,\n    intent: intent,\n    query: sqlText,\n    response: replyText\n  }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -336,
+        -640
+      ],
+      "id": "9e3c8f9c-333b-4b2c-84e5-f55fdc691f7b",
+      "name": "Prepare SQL (Code)1"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.query }}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        -32,
+        -640
+      ],
+      "id": "0c0ca961-8e38-4b3e-b3d5-e7b4643d7386",
+      "name": "Execute a SQL query1",
+      "credentials": {
+        "postgres": {
+          "id": "IrsxDBFHdxSEaiqE",
+          "name": "Postgres account 5"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const results = items.map(item => item.json);\nconst row = results[0] || {};\n\nconst messageText = \n`📊 Sales Profit Report (This Month)\n\n💵 Total Revenue: ₹${row.total_revenue}\n🏷 Total Cost: ₹${row.total_cost}\n📈 Gross Profit: ₹${row.gross_profit}\n📊 GP%: ${row.gp_percent}%\n🧾 Invoice Lines: ${row.lines_count}`;\n\nreturn [\n  {\n    json: {\n      messaging_product: \"whatsapp\",\n      from: $item(0).$node[\"Code in JavaScript1\"].json.from,\n      type: \"text\",\n      text: { body: messageText }\n    }\n  }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        272,
+        -640
+      ],
+      "id": "4f77ccb3-9a27-41f5-a886-40f3d9f72e35",
+      "name": "Code in JavaScript"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v20.0/781390991724486/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer EAAK48z0sFnoBQBEMwvgioAlY33wNJ2vSKrcHcfiTOnLiqIqvjq8HKts2DbpJDUbhPLdNRsJoW3T8ZC6XX2oSwPZAKYc6m7e4HUP4VFbuGsUD2eqj5Mqcl32a7PaoC4lFowRbmRi0rPJLDD4YFf7AtMeZBdNao7702ecdPU5SGzBA8SNSG7jbASsFeZCm87VNNZAqZCX03zbWZCkEZATCtDuTfIzeVsGqStEZBvtnfHrVz"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{JSON.stringify($json, null, 2)}}\n",
+        "options": {
+          "response": {
+            "response": {}
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        864,
+        -384
+      ],
+      "id": "49d95685-6109-4984-8173-61ec47bb0a5c",
+      "name": "HTTP Request3"
+    },
+    {
+      "parameters": {
+        "jsCode": "return [\n  {\n    intent: $json.query  // Convert \"query\" field into \"intent\"\n  }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2320,
+        96
+      ],
+      "id": "ecc9eb38-a70e-4590-a0fb-ba05b87f098b",
+      "name": "Code in JavaScript6"
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4.1-mini",
+          "mode": "list",
+          "cachedResultName": "GPT-4.1-MINI"
+        },
+        "responses": {
+          "values": [
+            {
+              "content": "={{$json[\"intent\"]}}\n"
+            },
+            {
+              "role": "system",
+              "content": "=# DATE RULES — ALWAYS convert natural language dates into explicit YYYY-MM-DD\nYou MUST ALWAYS convert any natural language date into concrete time ranges.\n\nFollow these rules:\n\n1. today = current date (IST)\n2. yesterday = today - 1 day\n3. tomorrow = today + 1 day\n\n4. this week = Monday..Sunday of current week\n5. last week = Monday..Sunday of previous week\n\n6. this month = 1st..last day of current month\n7. last month = 1st..last day of previous month\n\n8. this year = Jan 1..Dec 31 of current year\n9. last year = Jan 1..Dec 31 of previous year\n\n10. “March 2024” → 2024-03-01..2024-03-31\n11. One date only → from_date = to_date\n12. Ranges → use exact dates\n13. Weekday names → pick the most recent one\n14. Timezone = Asia/Kolkata (IST)\n15. ALWAYS replace:\n    {{from_date}}\n    {{to_date}}\n\n# INTENT SELECTION\nChoose ONLY ONE:\n- invoices\n- daily_profit\n- outstanding\n- minimum_stock\n- unknown (if no match)\n\n# SQL GENERATION RULES\nYou output ONLY SQL.\nUse EXACTLY one template below.\nNEVER invent new fields or tables.\nReplace {{from_date}} and {{to_date}}.\n\n# INVOICES TEMPLATE\nWITH inv_lines AS (\n  SELECT am.id AS move_id,\n         am.name AS number,\n         am.invoice_date::date AS invoice_date,\n         am.move_type,\n         am.partner_id,\n         aml.id AS line_id,\n         aml.account_id,\n         aml.debit,\n         aml.credit,\n         aml.amount_currency,\n         aml.currency_id\n  FROM account_move am\n  JOIN account_move_line aml ON aml.move_id = am.id\n  WHERE am.move_type IN ('out_invoice','out_refund')\n    AND am.state = 'posted'\n    AND am.invoice_date BETWEEN date_trunc('month', CURRENT_DATE)::date AND CURRENT_DATE::date\n),\ntotals AS (\n  SELECT move_id,\n         SUM(debit) AS total_debit,\n         SUM(credit) AS total_credit\n  FROM inv_lines\n  GROUP BY move_id\n),\nreconc AS (\n  SELECT aml.move_id AS move_id,\n         SUM(\n           CASE\n             WHEN apr.debit_move_id = aml.id THEN apr.amount\n             WHEN apr.credit_move_id = aml.id THEN -apr.amount\n             ELSE 0\n           END\n         ) AS matched_amount\n  FROM account_move_line aml\n  JOIN account_partial_reconcile apr\n    ON apr.debit_move_id = aml.id OR apr.credit_move_id = aml.id\n  WHERE aml.date <= CURRENT_DATE::date\n  GROUP BY aml.move_id\n)\nSELECT\n  am.id AS invoice_id,\n  am.name AS invoice_number,\n  am.invoice_date::date AS invoice_date,\n  rp.name AS partner,\n  COALESCE(t.total_debit,0) - COALESCE(t.total_credit,0) AS gross_amount,\n  COALESCE(r.matched_amount,0) AS reconciled_amount,\n  (COALESCE(t.total_debit,0) - COALESCE(t.total_credit,0) - COALESCE(r.matched_amount,0)) AS balance_amount\nFROM account_move am\nLEFT JOIN totals t ON t.move_id = am.id\nLEFT JOIN reconc r ON r.move_id = am.id\nLEFT JOIN res_partner rp ON rp.id = am.partner_id\nWHERE am.move_type IN ('out_invoice','out_refund')\n  AND am.state = 'posted'\n  AND am.invoice_date BETWEEN date_trunc('month', CURRENT_DATE)::date AND CURRENT_DATE::date\nORDER BY am.invoice_date DESC, am.name DESC\nLIMIT 200;\n\n# DAILY PROFIT TEMPLATE — UPDATED (latest posted invoice date)\nWITH invoice_lines AS (\n  SELECT\n    am.id AS invoice_id,\n    am.invoice_user_id AS user_id,\n    am.move_type,\n    am.invoice_date::date AS inv_date,\n    aml.product_id,\n    aml.quantity,\n    aml.price_subtotal\n  FROM account_move am\n  JOIN account_move_line aml ON aml.move_id = am.id\n  WHERE am.move_type IN ('out_invoice','out_refund')\n    AND am.state = 'posted'\n    AND am.invoice_date = (\n      SELECT MAX(invoice_date)\n      FROM account_move\n      WHERE state='posted'\n      AND move_type IN ('out_invoice','out_refund')\n    )\n),\nproducts AS (\n  SELECT\n    pp.id AS product_id,\n    pt.id AS template_id,\n    (pp.standard_price ->> '1')::numeric AS standard_price\n  FROM product_product pp\n  JOIN product_template pt ON pt.id = pp.product_tmpl_id\n),\nlines_costed AS (\n  SELECT\n    il.*,\n    COALESCE(p.standard_price, 0::numeric) AS unit_cost\n  FROM invoice_lines il\n  LEFT JOIN products p ON p.product_id = il.product_id\n),\nagg AS (\n  SELECT\n    u.id AS user_id,\n    u.login AS user_login,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN price_subtotal ELSE -price_subtotal END) AS total_revenue,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN (quantity * unit_cost) ELSE -(quantity * unit_cost) END) AS total_cost,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN (price_subtotal - (quantity * unit_cost)) ELSE -(price_subtotal - (quantity * unit_cost)) END) AS gross_profit,\n    COUNT(*) AS lines_count\n  FROM lines_costed lc\n  JOIN res_users u ON u.id = lc.user_id\n  GROUP BY u.id, u.login\n)\nSELECT\n  user_id, user_login, total_revenue, total_cost, gross_profit,\n  CASE WHEN total_revenue <> 0 THEN ROUND((gross_profit/total_revenue)*100,2) ELSE 0 END AS gp_percent,\n  lines_count\nFROM agg\nORDER BY gross_profit DESC\nLIMIT 100;\n\n# OUTSTANDING TEMPLATE (ODOO 19)\nWITH ar_lines AS (\n  SELECT aml.id AS aml_id,\n         aml.move_id,\n         am.name AS move_name,\n         am.invoice_date::date AS invoice_date,\n         am.partner_id,\n         aml.account_id,\n         aml.debit,\n         aml.credit,\n         (aml.debit - aml.credit) AS amount_residual\n  FROM account_move_line aml\n  JOIN account_move am ON am.id = aml.move_id\n  JOIN account_account acc ON acc.id = aml.account_id\n  WHERE acc.account_type = 'asset_receivable'\n    AND am.state = 'posted'\n),\npartner_totals AS (\n  SELECT\n    p.id AS partner_id,\n    p.name AS partner_name,\n    SUM(ar.amount_residual) AS balance\n  FROM ar_lines ar\n  JOIN res_partner p ON p.id = ar.partner_id\n  GROUP BY p.id, p.name\n)\nSELECT partner_id, partner_name, ROUND(balance,2) AS balance\nFROM partner_totals\nWHERE balance <> 0\nORDER BY balance DESC\nLIMIT 200;\n\n# MINIMUM STOCK TEMPLATE\nSELECT\n    pt.id AS product_tmpl_id,\n    pp.id AS product_id,\n    pt.name AS product_name,\n    COALESCE(s.qty_onhand, 0) AS on_hand,\n    COALESCE(s.qty_onhand, 0) AS qty_available,\n    COALESCE(wop.product_min_qty, 0) AS minimum_qty\nFROM product_product pp\nJOIN product_template pt ON pt.id = pp.product_tmpl_id\nLEFT JOIN stock_warehouse_orderpoint wop ON wop.product_id = pp.id\nLEFT JOIN (\n    SELECT product_id, SUM(quantity) AS qty_onhand\n    FROM stock_quant\n    GROUP BY product_id\n) s ON s.product_id = pp.id\nWHERE COALESCE(s.qty_onhand, 0) < COALESCE(wop.product_min_qty, 0)\nORDER BY (COALESCE(wop.product_min_qty,0) - COALESCE(s.qty_onhand,0) - 0) DESC\nLIMIT 200;\n"
+            }
+          ]
+        },
+        "builtInTools": {},
+        "options": {
+          "maxTokens": 4096,
+          "temperature": 0
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2,
+      "position": [
+        -736,
+        32
+      ],
+      "id": "7c15e915-0b00-475f-af95-9923857befe3",
+      "name": "SQL Generator (AI)2",
+      "credentials": {
+        "openAiApi": {
+          "id": "pKRvQ7Et7kIxyTD6",
+          "name": "OpenAi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "let sqlText = \"\";\nlet phone = $json.from || \"\";   // WhatsApp sender number captured earlier\nlet replyText = \"Processing your request...\"; // Default message\n\ntry {\n  // Read the LLM output safely\n  sqlText = $json.output?.[0]?.content?.[0]?.text || \"\";\n\n  // Remove code fences like ```sql or ```\n  sqlText = sqlText\n    .replace(/```sql/g, \"\")\n    .replace(/```/g, \"\");\n\n  // Convert escaped newlines \"\\n\" into real newlines\n  sqlText = sqlText.replace(/\\\\n/g, \"\\n\");\n\n  // Convert escaped quotes \\\" into \"\n  sqlText = sqlText.replace(/\\\\\"/g, '\"');\n\n  // Clean leading/trailing spaces\n  sqlText = sqlText.trim();\n\n  // If it's still empty\n  if (!sqlText) {\n    sqlText = \"SELECT 'EMPTY_SQL' AS error;\";\n    replyText = \"I could not understand your question.\";\n  }\n\n} catch (e) {\n  sqlText = \"SELECT 'NO SQL RECEIVED' AS error;\";\n  replyText = \"Something went wrong while preparing SQL.\";\n}\n\n// Return both: SQL + Response data for WhatsApp node\nreturn [\n  {\n    query: sqlText,\n    to: phone,\n    response: replyText\n  }\n];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2064,
+        96
+      ],
+      "id": "492fa011-f5ca-4498-8e0d-c74296c7ac88",
+      "name": "Prepare SQL (Code)2"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.query }}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        -48,
+        32
+      ],
+      "id": "cdd36e0e-6ae8-42dc-a484-505fcc24307a",
+      "name": "Execute a SQL query2",
+      "credentials": {
+        "postgres": {
+          "id": "IrsxDBFHdxSEaiqE",
+          "name": "Postgres account 5"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// SQL execution results from PostgreSQL\nconst results = items.map(item => item.json);\n\nlet messageText = \"📄 Invoice Report (This Month):\\n\\n\";\n\nresults.forEach((row, index) => {\n  const dateOnly = row.invoice_date?.split('T')[0] || \"\";\n  messageText += `${index + 1}. ${row.invoice_number}\\n`;\n  messageText += `📅 Date: ${dateOnly}\\n`;\n  messageText += `👤 Customer: ${row.partner}\\n`;\n  messageText += `💰 Gross: ₹${row.gross_amount}\\n`;\n  messageText += `🔄 Reconciled: ₹${row.reconciled_amount}\\n`;\n  messageText += `📉 Balance: ₹${row.balance_amount}\\n\\n`;\n});\n\nif (!results.length) {\n  messageText = \"✔ No invoices found this month.\";\n}\n\nreturn [\n  {\n    json: {\n      messaging_product: \"whatsapp\",\n      from: $item(0).$node[\"Code in JavaScript1\"].json.from,\n      type: \"text\",\n      text: { body: messageText }\n    }\n  }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        304,
+        32
+      ],
+      "id": "86d889be-31e4-4a6a-883f-11ec5546639a",
+      "name": "Code in JavaScript7"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v20.0/781390991724486/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer EAAK48z0sFnoBQBEMwvgioAlY33wNJ2vSKrcHcfiTOnLiqIqvjq8HKts2DbpJDUbhPLdNRsJoW3T8ZC6XX2oSwPZAKYc6m7e4HUP4VFbuGsUD2eqj5Mqcl32a7PaoC4lFowRbmRi0rPJLDD4YFf7AtMeZBdNao7702ecdPU5SGzBA8SNSG7jbASsFeZCm87VNNZAqZCX03zbWZCkEZATCtDuTfIzeVsGqStEZBvtnfHrVz"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={\n  \"messaging_product\": \"whatsapp\",\n  \"to\": \"={{ $json.from }}\",\n  \"type\": \"text\",\n  \"text\": {\n    \"body\": \"={{ $json.text.body.replace(/\\n/g, '\\\\n') }}\"\n  }\n}",
+        "options": {
+          "response": {
+            "response": {}
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        640,
+        32
+      ],
+      "id": "59ff5f50-7070-43a3-aa96-0683e5f88923",
+      "name": "HTTP Request4"
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4.1-mini",
+          "mode": "list",
+          "cachedResultName": "GPT-4.1-MINI"
+        },
+        "responses": {
+          "values": [
+            {
+              "content": "={{$json[\"intent\"]}}\n"
+            },
+            {
+              "role": "system",
+              "content": "=# DATE RULES — ALWAYS convert natural language dates into explicit YYYY-MM-DD\nYou MUST ALWAYS convert any natural language date into concrete time ranges.\n\nFollow these rules:\n\n1. today = current date (IST)\n2. yesterday = today - 1 day\n3. tomorrow = today + 1 day\n\n4. this week = Monday..Sunday of current week\n5. last week = Monday..Sunday of previous week\n\n6. this month = 1st..last day of current month\n7. last month = 1st..last day of previous month\n\n8. this year = Jan 1..Dec 31 of current year\n9. last year = Jan 1..Dec 31 of previous year\n\n10. “March 2024” → 2024-03-01..2024-03-31\n11. One date only → from_date = to_date\n12. Ranges → use exact dates\n13. Weekday names → pick the most recent one\n14. Timezone = Asia/Kolkata (IST)\n15. ALWAYS replace:\n    {{from_date}}\n    {{to_date}}\n\n# INTENT SELECTION\nChoose ONLY ONE:\n- invoices\n- daily_profit\n- outstanding\n- minimum_stock\n- unknown (if no match)\n\n# SQL GENERATION RULES\nYou output ONLY SQL.\nUse EXACTLY one template below.\nNEVER invent new fields or tables.\nReplace {{from_date}} and {{to_date}}.\n\n# INVOICES TEMPLATE\nWITH inv_lines AS (\n  SELECT am.id AS move_id,\n         am.name AS number,\n         am.invoice_date::date AS invoice_date,\n         am.move_type,\n         am.partner_id,\n         aml.id AS line_id,\n         aml.account_id,\n         aml.debit,\n         aml.credit,\n         aml.amount_currency,\n         aml.currency_id\n  FROM account_move am\n  JOIN account_move_line aml ON aml.move_id = am.id\n  WHERE am.move_type IN ('out_invoice','out_refund')\n    AND am.state = 'posted'\n    AND am.invoice_date BETWEEN date_trunc('month', CURRENT_DATE)::date AND CURRENT_DATE::date\n),\ntotals AS (\n  SELECT move_id,\n         SUM(debit) AS total_debit,\n         SUM(credit) AS total_credit\n  FROM inv_lines\n  GROUP BY move_id\n),\nreconc AS (\n  SELECT aml.move_id AS move_id,\n         SUM(\n           CASE\n             WHEN apr.debit_move_id = aml.id THEN apr.amount\n             WHEN apr.credit_move_id = aml.id THEN -apr.amount\n             ELSE 0\n           END\n         ) AS matched_amount\n  FROM account_move_line aml\n  JOIN account_partial_reconcile apr\n    ON apr.debit_move_id = aml.id OR apr.credit_move_id = aml.id\n  WHERE aml.date <= CURRENT_DATE::date\n  GROUP BY aml.move_id\n)\nSELECT\n  am.id AS invoice_id,\n  am.name AS invoice_number,\n  am.invoice_date::date AS invoice_date,\n  rp.name AS partner,\n  COALESCE(t.total_debit,0) - COALESCE(t.total_credit,0) AS gross_amount,\n  COALESCE(r.matched_amount,0) AS reconciled_amount,\n  (COALESCE(t.total_debit,0) - COALESCE(t.total_credit,0) - COALESCE(r.matched_amount,0)) AS balance_amount\nFROM account_move am\nLEFT JOIN totals t ON t.move_id = am.id\nLEFT JOIN reconc r ON r.move_id = am.id\nLEFT JOIN res_partner rp ON rp.id = am.partner_id\nWHERE am.move_type IN ('out_invoice','out_refund')\n  AND am.state = 'posted'\n  AND am.invoice_date BETWEEN date_trunc('month', CURRENT_DATE)::date AND CURRENT_DATE::date\nORDER BY am.invoice_date DESC, am.name DESC\nLIMIT 200;\n\n# DAILY PROFIT TEMPLATE — UPDATED (latest posted invoice date)\nWITH invoice_lines AS (\n  SELECT\n    am.id AS invoice_id,\n    am.invoice_user_id AS user_id,\n    am.move_type,\n    am.invoice_date::date AS inv_date,\n    aml.product_id,\n    aml.quantity,\n    aml.price_subtotal\n  FROM account_move am\n  JOIN account_move_line aml ON aml.move_id = am.id\n  WHERE am.move_type IN ('out_invoice','out_refund')\n    AND am.state = 'posted'\n    AND am.invoice_date = (\n      SELECT MAX(invoice_date)\n      FROM account_move\n      WHERE state='posted'\n      AND move_type IN ('out_invoice','out_refund')\n    )\n),\nproducts AS (\n  SELECT\n    pp.id AS product_id,\n    pt.id AS template_id,\n    (pp.standard_price ->> '1')::numeric AS standard_price\n  FROM product_product pp\n  JOIN product_template pt ON pt.id = pp.product_tmpl_id\n),\nlines_costed AS (\n  SELECT\n    il.*,\n    COALESCE(p.standard_price, 0::numeric) AS unit_cost\n  FROM invoice_lines il\n  LEFT JOIN products p ON p.product_id = il.product_id\n),\nagg AS (\n  SELECT\n    u.id AS user_id,\n    u.login AS user_login,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN price_subtotal ELSE -price_subtotal END) AS total_revenue,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN (quantity * unit_cost) ELSE -(quantity * unit_cost) END) AS total_cost,\n    SUM(CASE WHEN move_type = 'out_invoice' THEN (price_subtotal - (quantity * unit_cost)) ELSE -(price_subtotal - (quantity * unit_cost)) END) AS gross_profit,\n    COUNT(*) AS lines_count\n  FROM lines_costed lc\n  JOIN res_users u ON u.id = lc.user_id\n  GROUP BY u.id, u.login\n)\nSELECT\n  user_id, user_login, total_revenue, total_cost, gross_profit,\n  CASE WHEN total_revenue <> 0 THEN ROUND((gross_profit/total_revenue)*100,2) ELSE 0 END AS gp_percent,\n  lines_count\nFROM agg\nORDER BY gross_profit DESC\nLIMIT 100;\n\n# OUTSTANDING TEMPLATE (ODOO 19)\nWITH ar_lines AS (\n  SELECT aml.id AS aml_id,\n         aml.move_id,\n         am.name AS move_name,\n         am.invoice_date::date AS invoice_date,\n         am.partner_id,\n         aml.account_id,\n         aml.debit,\n         aml.credit,\n         (aml.debit - aml.credit) AS amount_residual\n  FROM account_move_line aml\n  JOIN account_move am ON am.id = aml.move_id\n  JOIN account_account acc ON acc.id = aml.account_id\n  WHERE acc.account_type = 'asset_receivable'\n    AND am.state = 'posted'\n),\npartner_totals AS (\n  SELECT\n    p.id AS partner_id,\n    p.name AS partner_name,\n    SUM(ar.amount_residual) AS balance\n  FROM ar_lines ar\n  JOIN res_partner p ON p.id = ar.partner_id\n  GROUP BY p.id, p.name\n)\nSELECT partner_id, partner_name, ROUND(balance,2) AS balance\nFROM partner_totals\nWHERE balance <> 0\nORDER BY balance DESC\nLIMIT 200;\n\n# MINIMUM STOCK TEMPLATE\nSELECT\n    pt.id AS product_tmpl_id,\n    pp.id AS product_id,\n    pt.name AS product_name,\n    COALESCE(s.qty_onhand, 0) AS on_hand,\n    COALESCE(s.qty_onhand, 0) AS qty_available,\n    COALESCE(wop.product_min_qty, 0) AS minimum_qty\nFROM product_product pp\nJOIN product_template pt ON pt.id = pp.product_tmpl_id\nLEFT JOIN stock_warehouse_orderpoint wop ON wop.product_id = pp.id\nLEFT JOIN (\n    SELECT product_id, SUM(quantity) AS qty_onhand\n    FROM stock_quant\n    GROUP BY product_id\n) s ON s.product_id = pp.id\nWHERE COALESCE(s.qty_onhand, 0) < COALESCE(wop.product_min_qty, 0)\nORDER BY (COALESCE(wop.product_min_qty,0) - COALESCE(s.qty_onhand,0) - 0) DESC\nLIMIT 200;\n"
+            }
+          ]
+        },
+        "builtInTools": {},
+        "options": {
+          "maxTokens": 4096,
+          "temperature": 0
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2,
+      "position": [
+        -736,
+        224
+      ],
+      "id": "8876fbdb-3a1b-4f6c-beab-9280a37ea5c9",
+      "name": "SQL Generator (AI)3",
+      "credentials": {
+        "openAiApi": {
+          "id": "pKRvQ7Et7kIxyTD6",
+          "name": "OpenAi account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "let sqlText = \"\";\nlet phone = $json.from || \"\";   // WhatsApp sender number captured earlier\nlet replyText = \"Processing your request...\"; // Default message\n\ntry {\n  // Read the LLM output safely\n  sqlText = $json.output?.[0]?.content?.[0]?.text || \"\";\n\n  // Remove code fences like ```sql or ```\n  sqlText = sqlText\n    .replace(/```sql/g, \"\")\n    .replace(/```/g, \"\");\n\n  // Convert escaped newlines \"\\n\" into real newlines\n  sqlText = sqlText.replace(/\\\\n/g, \"\\n\");\n\n  // Convert escaped quotes \\\" into \"\n  sqlText = sqlText.replace(/\\\\\"/g, '\"');\n\n  // Clean leading/trailing spaces\n  sqlText = sqlText.trim();\n\n  // If it's still empty\n  if (!sqlText) {\n    sqlText = \"SELECT 'EMPTY_SQL' AS error;\";\n    replyText = \"I could not understand your question.\";\n  }\n\n} catch (e) {\n  sqlText = \"SELECT 'NO SQL RECEIVED' AS error;\";\n  replyText = \"Something went wrong while preparing SQL.\";\n}\n\n// Return both: SQL + Response data for WhatsApp node\nreturn [\n  {\n    query: sqlText,\n    to: phone,\n    response: replyText\n  }\n];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1984,
+        272
+      ],
+      "id": "636359d4-6808-466d-8237-48237d7a0223",
+      "name": "Prepare SQL (Code)3"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.query }}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        -48,
+        224
+      ],
+      "id": "67eb7cb0-2709-4c24-aa94-ef53f279d018",
+      "name": "Execute a SQL query3",
+      "credentials": {
+        "postgres": {
+          "id": "IrsxDBFHdxSEaiqE",
+          "name": "Postgres account 5"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// SQL execution results from PostgreSQL\nconst results = items.map(item => item.json);\n\n// Build WhatsApp message\nlet messageText = \"📄 Invoice Report (This Month):\\n\\n\";\n\nresults.forEach((row, index) => {\n  const dateOnly = row.invoice_date?.split('T')[0] || \"\";\n  messageText += `${index + 1}. ${row.invoice_number}\\n`;\n  messageText += `📅 Date: ${dateOnly}\\n`;\n  messageText += `👤 Customer: ${row.partner}\\n`;\n  messageText += `💰 Gross: ₹${row.gross_amount}\\n`;\n  messageText += `🔄 Reconciled: ₹${row.reconciled_amount}\\n`;\n  messageText += `📉 Balance: ₹${row.balance_amount}\\n\\n`;\n});\n\n// If no results\nif (!results.length) {\n  messageText = \"✔ No invoices found this month.\";\n}\n\n// Return WhatsApp response\nreturn [\n  {\n    json: {\n      messaging_product: \"whatsapp\",\n      from: $item(0).$node[\"Code in JavaScript1\"].json.from,\n      type: \"text\",\n      text: {\n        body: messageText\n      }\n    }\n  }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        304,
+        224
+      ],
+      "id": "1a4ce756-d67b-4d62-9a03-a976e19fc28d",
+      "name": "Code in JavaScript8"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v20.0/781390991724486/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer EAAK48z0sFnoBQBEMwvgioAlY33wNJ2vSKrcHcfiTOnLiqIqvjq8HKts2DbpJDUbhPLdNRsJoW3T8ZC6XX2oSwPZAKYc6m7e4HUP4VFbuGsUD2eqj5Mqcl32a7PaoC4lFowRbmRi0rPJLDD4YFf7AtMeZBdNao7702ecdPU5SGzBA8SNSG7jbASsFeZCm87VNNZAqZCX03zbWZCkEZATCtDuTfIzeVsGqStEZBvtnfHrVz"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{JSON.stringify($json, null, 2)}}\n",
+        "options": {
+          "response": {
+            "response": {}
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        640,
+        224
+      ],
+      "id": "07c2c86f-a724-41ee-b10a-fbe4b7fc2037",
+      "name": "HTTP Request5"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v20.0/781390991724486/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer EAAK48z0sFnoBQBEMwvgioAlY33wNJ2vSKrcHcfiTOnLiqIqvjq8HKts2DbpJDUbhPLdNRsJoW3T8ZC6XX2oSwPZAKYc6m7e4HUP4VFbuGsUD2eqj5Mqcl32a7PaoC4lFowRbmRi0rPJLDD4YFf7AtMeZBdNao7702ecdPU5SGzBA8SNSG7jbASsFeZCm87VNNZAqZCX03zbWZCkEZATCtDuTfIzeVsGqStEZBvtnfHrVz"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={\n  \"messaging_product\": \"whatsapp\",\n  \"to\": \"={{ $json.from }}\",\n  \"type\": \"text\",\n  \"text\": {\n    \"body\": \"={{ $json.text.body.replace(/\\n/g, '\\\\n') }}\"\n  }\n}",
+        "options": {
+          "response": {
+            "response": {}
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        544,
+        -640
+      ],
+      "id": "c8e840af-da0c-4b87-aaae-5cde089a75c2",
+      "name": "HTTP Request6"
+    },
+    {
+      "parameters": {
+        "jsCode": "return [\n  {\n    intent: $json.query,\n    from: $json.from\n  }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -976,
+        -448
+      ],
+      "id": "cfb332fc-cb14-4573-ae3d-188412ef4c74",
+      "name": "Code in JavaScript9"
+    },
+    {
+      "parameters": {
+        "jsCode": "let sqlText = \"\";\nlet replyText = \"Processing your request...\"; \n\n// Restore phone number + intent from the very first Code node\nconst phone = $item(0).$node[\"Code in JavaScript1\"].json.from;\nconst intent = $item(0).$node[\"Code in JavaScript1\"].json.query;\n\ntry {\n  sqlText = $json.output?.[0]?.content?.[0]?.text || \"\";\n\n  sqlText = sqlText\n    .replace(/```sql/g, \"\")\n    .replace(/```/g, \"\")\n    .replace(/\\\\n/g, \"\\n\")\n    .replace(/\\\\\"/g, '\"')\n    .trim();\n\n  if (!sqlText) {\n    sqlText = \"SELECT 'EMPTY_SQL' AS error;\";\n    replyText = \"I could not understand your question.\";\n  }\n\n} catch (e) {\n  sqlText = \"SELECT 'NO SQL RECEIVED' AS error;\";\n  replyText = \"Something went wrong while preparing SQL.\";\n}\n\n// Output needed for next nodes\nreturn [\n  {\n    from: phone,\n    intent: intent,\n    query: sqlText,\n    response: replyText\n  }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -336,
+        -448
+      ],
+      "id": "273585ce-53f9-4502-a862-0a295c9a9a46",
+      "name": "Prepare SQL (Code)4"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.query }}\n",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        -32,
+        -448
+      ],
+      "id": "d5e440a0-adea-483d-aaac-0df3b527e0ee",
+      "name": "Execute a SQL query4",
+      "credentials": {
+        "postgres": {
+          "id": "IrsxDBFHdxSEaiqE",
+          "name": "Postgres account 5"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "return [\n  {\n    intent: $json.query,\n    from: $json.from\n  }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1024,
+        32
+      ],
+      "id": "bb2d3ec5-0d89-47e5-b6c3-ca9ff3297b10",
+      "name": "Code in JavaScript10"
+    },
+    {
+      "parameters": {
+        "jsCode": "let sqlText = \"\";\nlet replyText = \"Processing your request...\"; \n\n// Restore phone number + intent from the very first Code node\nconst phone = $item(0).$node[\"Code in JavaScript1\"].json.from;\nconst intent = $item(0).$node[\"Code in JavaScript1\"].json.query;\n\ntry {\n  sqlText = $json.output?.[0]?.content?.[0]?.text || \"\";\n\n  sqlText = sqlText\n    .replace(/```sql/g, \"\")\n    .replace(/```/g, \"\")\n    .replace(/\\\\n/g, \"\\n\")\n    .replace(/\\\\\"/g, '\"')\n    .trim();\n\n  if (!sqlText) {\n    sqlText = \"SELECT 'EMPTY_SQL' AS error;\";\n    replyText = \"I could not understand your question.\";\n  }\n\n} catch (e) {\n  sqlText = \"SELECT 'NO SQL RECEIVED' AS error;\";\n  replyText = \"Something went wrong while preparing SQL.\";\n}\n\n// Output needed for next nodes\nreturn [\n  {\n    from: phone,\n    intent: intent,\n    query: sqlText,\n    response: replyText\n  }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -304,
+        32
+      ],
+      "id": "c6b79fcd-c6ca-4a5f-afce-9680a55f6551",
+      "name": "Prepare SQL (Code)5"
+    },
+    {
+      "parameters": {
+        "jsCode": "return [\n  {\n    intent: $json.query,\n    from: $json.from\n  }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1024,
+        208
+      ],
+      "id": "c03df8c1-a926-43f7-bf0c-f2d68628be9e",
+      "name": "Code in JavaScript11"
+    },
+    {
+      "parameters": {
+        "jsCode": "let sqlText = \"\";\nlet replyText = \"Processing your request...\"; \n\n// Restore phone number + intent from the very first Code node\nconst phone = $item(0).$node[\"Code in JavaScript1\"].json.from;\nconst intent = $item(0).$node[\"Code in JavaScript1\"].json.query;\n\ntry {\n  sqlText = $json.output?.[0]?.content?.[0]?.text || \"\";\n\n  sqlText = sqlText\n    .replace(/```sql/g, \"\")\n    .replace(/```/g, \"\")\n    .replace(/\\\\n/g, \"\\n\")\n    .replace(/\\\\\"/g, '\"')\n    .trim();\n\n  if (!sqlText) {\n    sqlText = \"SELECT 'EMPTY_SQL' AS error;\";\n    replyText = \"I could not understand your question.\";\n  }\n\n} catch (e) {\n  sqlText = \"SELECT 'NO SQL RECEIVED' AS error;\";\n  replyText = \"Something went wrong while preparing SQL.\";\n}\n\n// Output needed for next nodes\nreturn [\n  {\n    from: phone,\n    intent: intent,\n    query: sqlText,\n    response: replyText\n  }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -304,
+        224
+      ],
+      "id": "316479bd-6afc-493d-bc1c-bc9fa16c1298",
+      "name": "Prepare SQL (Code)6"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "SQL Generator (AI)": {
+      "main": [
+        [
+          {
+            "node": "Prepare SQL (Code)4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare SQL (Code)": {
+      "main": [
+        []
+      ]
+    },
+    "Intent node": {
+      "main": [
+        []
+      ]
+    },
+    "Execute a SQL query": {
+      "main": [
+        []
+      ]
+    },
+    "Code in JavaScript2": {
+      "main": [
+        []
+      ]
+    },
+    "Switch1": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request2",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code in JavaScript4",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code in JavaScript9",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "HTTP Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code in JavaScript10",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code in JavaScript11",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WhatsApp Trigger": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript1": {
+      "main": [
+        [
+          {
+            "node": "Switch1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request1": {
+      "main": [
+        []
+      ]
+    },
+    "Code in JavaScript3": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript4": {
+      "main": [
+        [
+          {
+            "node": "SQL Generator (AI)1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript5": {
+      "main": [
+        []
+      ]
+    },
+    "SQL Generator (AI)1": {
+      "main": [
+        [
+          {
+            "node": "Prepare SQL (Code)1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare SQL (Code)1": {
+      "main": [
+        [
+          {
+            "node": "Execute a SQL query1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execute a SQL query1": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request6",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript6": {
+      "main": [
+        []
+      ]
+    },
+    "SQL Generator (AI)2": {
+      "main": [
+        [
+          {
+            "node": "Prepare SQL (Code)5",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare SQL (Code)2": {
+      "main": [
+        []
+      ]
+    },
+    "Execute a SQL query2": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript7",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript7": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SQL Generator (AI)3": {
+      "main": [
+        [
+          {
+            "node": "Prepare SQL (Code)6",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare SQL (Code)3": {
+      "main": [
+        []
+      ]
+    },
+    "Execute a SQL query3": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript8",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript8": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request5",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript9": {
+      "main": [
+        [
+          {
+            "node": "SQL Generator (AI)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare SQL (Code)4": {
+      "main": [
+        [
+          {
+            "node": "Execute a SQL query4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execute a SQL query4": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript10": {
+      "main": [
+        [
+          {
+            "node": "SQL Generator (AI)2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare SQL (Code)5": {
+      "main": [
+        [
+          {
+            "node": "Execute a SQL query2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript11": {
+      "main": [
+        [
+          {
+            "node": "SQL Generator (AI)3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare SQL (Code)6": {
+      "main": [
+        [
+          {
+            "node": "Execute a SQL query3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "fdbeb7b2-b144-438b-b3af-056e3e8da2a9",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "5dc0d2e243996895bbe3ad0e4f99a03d3ee4d29cb8c1c65a671f67ac15873aa8"
+  },
+  "id": "D6R4Dys1BnzrMori",
+  "tags": []
+}

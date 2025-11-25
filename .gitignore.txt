@@ -1,0 +1,10 @@
+# Do not upload secrets
+.env
+*.env
+
+# Do not upload local DB files
+*.sqlite
+*.db
+
+# Do not upload local dependencies
+node_modules/
